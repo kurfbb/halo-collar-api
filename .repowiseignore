@@ -1,0 +1,25 @@
+# Auto-generated repowise ignore patterns
+node_modules/
+dist/
+build/
+out/
+public/
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.ansible_cache/
+.terraform/
+packer_cache/
+*.iso
+*.ova
+*.ovf
+*.box
+.git/
+*.lock
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+*.min.js
+*.map

@@ -428,6 +428,13 @@ def _build_auth(subparsers: Any) -> None:
         help="Prompt for Halo email/password and use the Android password grant.",
     )
     mode.add_argument(
+        "--form-grant",
+        dest="form_grant",
+        action="store_true",
+        help="Prompt for Halo email/password and log in through the web-form "
+        "endpoint (no browser, no captcha widget).",
+    )
+    mode.add_argument(
         "--from-refresh-token",
         action="store_true",
         help="Securely prompt for an existing refresh token instead of opening a browser.",
@@ -1826,6 +1833,15 @@ def _auth_login(args: argparse.Namespace, _: HaloClient | None, out: Output) -> 
             password = getpass.getpass("Halo account password (input hidden; never stored): ")
             try:
                 tokens = oauth.password_login(username, password)
+            finally:
+                password = ""
+        elif args.form_grant:
+            _require_input(args, "The form login needs an interactive terminal.")
+            username = input("Halo account email: ").strip()
+            password = getpass.getpass("Halo account password (input hidden; never stored): ")
+            try:
+                flow = oauth.begin_login()
+                tokens = oauth.form_login(username, password, flow)
             finally:
                 password = ""
         elif args.from_refresh_token:

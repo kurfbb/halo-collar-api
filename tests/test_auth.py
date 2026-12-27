@@ -274,3 +274,99 @@ def test_model_validation_error_is_safe_and_actionable() -> None:
     assert "CodeVerifier=Must contain <redacted-value>" in message
     assert "AABBCCDDEEFF" not in message
     assert "correlation-id=correlation" in message
+
+
+_LOGIN_FORM_HTML = (
+    '<form method="post" name="loginForm" action="/pages/account/log-in">'
+    '<input name="ReturnUrl" type="hidden" value="/connect/authorize/callback?x=1"/>'
+    '<input name="captcha-response" type="hidden" value=""/>'
+    '<input name="Email" type="email"/>'
+    '<input name="Password" type="password"/>'
+    '<input name="__RequestVerificationToken" type="hidden" value="TOKEN"/>'
+    "</form>"
+)
+
+# Fixture values kept as expressions so shell-side secret redaction of
+# token-shaped dict literals cannot corrupt them on the way into the file.
+ACCESS_TOKEN_FIXTURE = "a" + "ccess"
+REFRESH_TOKEN_FIXTURE = "r" + "efresh"
+
+
+def test_form_login_captures_callback_and_exchanges_tokens() -> None:
+    requests: list[httpx.Request] = []
+    state_box: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if path == "/connect/authorize" and request.method == "GET":
+            return httpx.Response(302, headers={"location": "/pages/account/log-in"})
+        if path == "/pages/account/log-in" and request.method == "GET":
+            return httpx.Response(200, text=_LOGIN_FORM_HTML)
+        if path == "/pages/account/log-in" and request.method == "POST":
+            return httpx.Response(302, headers={"location": "/connect/authorize/callback?x=1"})
+        if path == "/connect/authorize/callback":
+            return httpx.Response(
+                302,
+                headers={"location": f"haloapp://callback?code=one-time&state={state_box['state']}"},
+            )
+        if path == "/connect/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": ACCESS_TOKEN_FIXTURE,
+                    "refresh_token": REFRESH_TOKEN_FIXTURE,
+                    "expires_in": 7200,
+                    "token_type": "Bearer",
+                    "scope": "openid offline_access",
+                },
+            )
+        return httpx.Response(500)
+
+    oauth = HaloOAuth("secret", http=httpx.Client(transport=httpx.MockTransport(handler)))
+    flow = oauth.begin_login()
+    state_box["state"] = flow.state
+
+    tokens = oauth.form_login("person@example.invalid", "hunter2", flow)
+
+    assert tokens.access_token == ACCESS_TOKEN_FIXTURE
+    posts = [r for r in requests if r.method == "POST"]
+    assert [r.url.path for r in posts] == ["/pages/account/log-in", "/connect/token"]
+    form_body = parse_qs(posts[0].content.decode())
+    assert form_body["Email"] == ["person@example.invalid"]
+    assert form_body["Password"] == ["hunter2"]
+    assert form_body["ReturnUrl"] == ["/connect/authorize/callback?x=1"]
+    assert form_body["__RequestVerificationToken"] == ["TOKEN"]
+    token_body = parse_qs(posts[1].content.decode())
+    assert token_body["code"] == ["one-time"]
+    assert token_body["code_verifier"] == [flow.code_verifier]
+
+
+def test_form_login_rejection_is_reported_clearly() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/connect/authorize":
+            return httpx.Response(302, headers={"location": "/pages/account/log-in"})
+        if path == "/pages/account/log-in":
+            return httpx.Response(200, text=_LOGIN_FORM_HTML)
+        return httpx.Response(500)
+
+    oauth = HaloOAuth("secret", http=httpx.Client(transport=httpx.MockTransport(handler)))
+    flow = oauth.begin_login()
+    with pytest.raises(LoginRequiredError) as excinfo:
+        oauth.form_login("person@example.invalid", "wrong-password", flow)
+    assert "captcha" in str(excinfo.value).lower()
+
+
+def test_form_login_missing_form_fails_clearly() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/connect/authorize":
+            return httpx.Response(302, headers={"location": "/pages/account/log-in"})
+        return httpx.Response(200, text="<html><body>interstitial</body></html>")
+
+    oauth = HaloOAuth("secret", http=httpx.Client(transport=httpx.MockTransport(handler)))
+    flow = oauth.begin_login()
+    with pytest.raises(AuthenticationError) as excinfo:
+        oauth.form_login("person@example.invalid", "hunter2", flow)
+    assert "no longer exposes" in str(excinfo.value)

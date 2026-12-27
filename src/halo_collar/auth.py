@@ -11,7 +11,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -23,6 +23,7 @@ AUTHORIZE_PATH = "/connect/authorize"
 TOKEN_PATH = "/connect/token"
 REDIRECT_URI = "haloapp://callback"
 SCOPE = "openid email offline_access api.dogpark"
+LOGIN_PAGE_PATH = "/pages/account/log-in"
 # These are application credentials, not per-user secrets. Account passwords
 # and issued OAuth tokens remain private.
 IOS_CLIENT_SECRET = "ZfmP^5M2M$98R8A%"
@@ -109,6 +110,35 @@ def _pkce_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
+_LOGIN_FORM_RE = re.compile(r'<form[^>]*name="loginForm"[^>]*>(.*?)</form>', re.S)
+_INPUT_TAG_RE = re.compile(r"<input[^>]*>")
+_ATTR_RE = re.compile(r'(name|value)="([^"]*)"')
+
+
+def _login_form_fields(page: str) -> tuple[str, str] | None:
+    """Return ``(ReturnUrl, antiforgery token)`` from the hosted login form.
+
+    ``None`` when the page does not carry the expected form (layout change,
+    error page, interstitial), so callers can fail with a clear message
+    instead of posting garbage.
+    """
+
+    form = _LOGIN_FORM_RE.search(page)
+    if form is None:
+        return None
+    fields: dict[str, str] = {}
+    for tag in _INPUT_TAG_RE.findall(form.group(1)):
+        attrs = dict(_ATTR_RE.findall(tag))
+        name = attrs.get("name")
+        if name:
+            fields[name] = attrs.get("value", "")
+    return_url = fields.get("ReturnUrl")
+    token = fields.get("__RequestVerificationToken")
+    if not return_url or not token:
+        return None
+    return return_url, token
+
+
 class HaloOAuth:
     """Authenticate with one Halo mobile OAuth profile."""
 
@@ -163,6 +193,81 @@ class HaloOAuth:
             state=state,
             nonce=nonce,
         )
+
+    def _fetch_login_page(self, url: str) -> str:
+        """Follow http(s) redirects from the authorize URL to the form page."""
+
+        page = ""
+        for _ in range(6):
+            try:
+                response = self.http.get(url)
+            except httpx.HTTPError as exc:
+                raise AuthenticationError(
+                    "Could not reach Halo's login page. The login was not retried."
+                ) from exc
+            page = response.text
+            if _LOGIN_FORM_RE.search(page):
+                return page
+            location = response.headers.get("location")
+            if response.status_code not in (301, 302, 303, 307, 308) or not location:
+                return page
+            url = urljoin(f"{self.auth_base_url}/", location)
+        return page
+
+    def _follow_to_callback(self, response: httpx.Response) -> str:
+        """Walk a redirect chain until Halo issues its haloapp://callback URL."""
+
+        for _ in range(8):
+            location = response.headers.get("location")
+            if location and location.casefold().startswith("haloapp://"):
+                return location
+            if response.status_code not in (301, 302, 303, 307, 308) or not location:
+                break
+            response = self.http.get(urljoin(f"{self.auth_base_url}/", location))
+        raise LoginRequiredError(
+            "The form login did not produce an authorization code: Halo sent the "
+            "submission back to the login page. The credentials were rejected, or "
+            "the endpoint now requires a captcha token this client does not send."
+        )
+
+    def form_login(self, username: str, password: str, flow: AuthorizationFlow) -> TokenSet:
+        """Log in through Halo's web-form endpoint without a browser.
+
+        Reproduces what the hosted login page submits (email, password,
+        ReturnUrl, antiforgery token) and follows the OIDC redirect chain
+        until Halo issues its ``haloapp://callback`` URL; that URL is then
+        exchanged exactly like the hosted-browser flow. This path exists for
+        environments where the page's captcha widget cannot run (site CSP
+        changes, blocked embeds) and the captcha-gated password grant is
+        unavailable. The password is used once and never stored.
+        """
+
+        username = (username or "").strip()
+        if not username or not password:
+            raise ValueError("Halo account email and password are required.")
+        callback = ""
+        try:
+            fields = _login_form_fields(self._fetch_login_page(flow.url))
+            if fields is None:
+                raise AuthenticationError(
+                    "Halo's login page no longer exposes the expected form; form "
+                    "login cannot be built. Use the hosted browser flow."
+                )
+            return_url, token = fields
+            response = self.http.post(
+                f"{self.auth_base_url}{LOGIN_PAGE_PATH}",
+                data={
+                    "ReturnUrl": return_url,
+                    "captcha-response": "",
+                    "Email": username,
+                    "Password": password,
+                    "__RequestVerificationToken": token,
+                },
+            )
+            callback = self._follow_to_callback(response)
+        finally:
+            password = ""
+        return self.complete_login(callback, flow)
 
     def complete_login(self, callback_url: str, flow: AuthorizationFlow) -> TokenSet:
         parsed = urlsplit(callback_url.strip())
